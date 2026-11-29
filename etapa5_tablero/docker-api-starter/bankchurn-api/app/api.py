@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from typing import Any
-
+import joblib
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException
@@ -33,6 +33,11 @@ modelo = keras.models.load_model(
 )
 
 model_version = "etapa4b"
+
+# Cargar la regresión con su preprocesamiento
+modelo_regresion = joblib.load(
+    carpeta_modelos / "modelo_regresion.joblib"
+)
 
 
 # Ruta para verificar que la API esté funcionando
@@ -122,4 +127,68 @@ def predict(input_data: schemas.MultipleDataInputs) -> Any:
         "predictions": predicciones.tolist(),
         "probabilities": probabilidades.tolist(),
         "umbral": umbral
+    }
+
+# Ruta para estimar el precio por noche
+@api_router.post(
+    "/predict-price",
+    response_model=schemas.ResultadosRegresion,
+    status_code=200
+)
+def predecir_precio(input_data: schemas.InputsRegresion) -> Any:
+    datos = pd.DataFrame([
+        alojamiento.model_dump()
+        for alojamiento in input_data.inputs
+    ])
+
+    # Verificar que las categorías existan en el modelo entrenado
+    columnas_categoricas = [
+        "room_type",
+        "property_type",
+        "neighbourhood_cleansed"
+    ]
+
+    codificador = (
+        modelo_regresion
+        .named_steps["preprocessing"]
+        .named_transformers_["categorical"]
+    )
+
+    for columna, categorias in zip(
+        columnas_categoricas,
+        codificador.categories_
+    ):
+        desconocidas = sorted(
+            set(datos[columna]) - set(categorias)
+        )
+
+        if desconocidas:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "variable": columna,
+                    "categorias_no_reconocidas": desconocidas
+                }
+            )
+
+    logger.info(f"Estimando precio de {len(datos)} alojamiento(s)")
+
+    precios = np.asarray(
+        modelo_regresion.predict(datos),
+        dtype=float
+    ).ravel()
+
+    # Evitar mostrar estimaciones no válidas como precios
+    if not np.isfinite(precios).all() or (precios <= 0).any():
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "El modelo no produjo un precio positivo válido "
+                "para todos los alojamientos enviados."
+            )
+        )
+
+    return {
+        "version": "etapa4a",
+        "predictions": precios.tolist()
     }
